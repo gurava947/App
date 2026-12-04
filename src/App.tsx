@@ -764,7 +764,7 @@ function App() {
     setPage("Chats");
   };
 
-  if (!user) return <div className={`app-shell${darkMode ? " theme-dark" : ""}`}><LoginPage
+  if (!user) return <div className="app-shell"><LoginPage
     onLogin={handleLogin}
     onSignup={handleSignup}
     onVerifyEmail={handleVerifyEmail}

@@ -21,7 +21,9 @@ export function LoginPage({ onLogin, onSignup, onVerifyEmail, onRequestPasswordR
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [adminSetupToken, setAdminSetupToken] = useState("");
-  const [mode, setMode] = useState<LoginMode>(verificationToken ? "verifyEmail" : resetToken || supabaseRecovery ? "resetPassword" : "signIn");
+  const [mode, setMode] = useState<LoginMode>(
+    verificationToken ? "verifyEmail" : resetToken || supabaseRecovery ? "resetPassword" : supabaseAuth ? "signUp" : "signIn",
+  );
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
@@ -69,7 +71,7 @@ export function LoginPage({ onLogin, onSignup, onVerifyEmail, onRequestPasswordR
   return <main className="login-screen">
     <form className="login-card" onSubmit={submit}>
       <span className="brand-mark login-mark">IN</span>
-      <div className="eyebrow">{secureLogin ? "YOUR PRIVATE INBOX" : "YOUR LOCAL INBOX"}</div>
+      <div className="eyebrow">{secureLogin ? "SECURE SIGN IN" : "YOUR LOCAL INBOX"}</div>
       <h1>{title}</h1>
       {mode === "verifyEmail"
         ? <p>Open this page from the verification email, then confirm to activate your account.</p>
@@ -78,7 +80,7 @@ export function LoginPage({ onLogin, onSignup, onVerifyEmail, onRequestPasswordR
           : mode === "forgotPassword"
             ? <p>If an account exists for the email, we will send a password reset link.</p>
             : <p>{secureLogin
-              ? mode === "signUp" ? "Create an account with an email you can access. Verify it before signing in." : "Sign in to find people and connect. Chats and calls open after they accept."
+              ? mode === "signUp" ? "Create an account to find people, send connection requests, and chat after they accept." : "Sign in to find people and connect. Chats and calls open after they accept."
               : "Sign in to your account, find the other person, and send a connection request. Chats and calls open after they accept."}</p>}
       {mode === "verifyEmail" ? <>
         {!verificationToken && <div className="login-error" role="alert">This verification link is missing its token.</div>}
@@ -88,17 +90,20 @@ export function LoginPage({ onLogin, onSignup, onVerifyEmail, onRequestPasswordR
         {(mode === "signIn" || mode === "signUp" || mode === "forgotPassword") && <label>Email<input value={email} onChange={(event) => setEmail(event.target.value)} type="email" autoComplete="email" required /></label>}
         {(mode === "signIn" || mode === "signUp" || mode === "resetPassword") && <label>{mode === "resetPassword" ? "New password" : "Password"}<input value={password} onChange={(event) => setPassword(event.target.value)} type="password" autoComplete={mode === "signUp" || mode === "resetPassword" ? "new-password" : "current-password"} minLength={secureLogin ? 12 : undefined} maxLength={256} required={secureLogin} /></label>}
         {mode === "resetPassword" && <label>Confirm new password<input value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} type="password" autoComplete="new-password" minLength={secureLogin ? 12 : undefined} maxLength={256} required /></label>}
-        {secureLogin && mode === "signUp" && <label>Administrator setup token (admin accounts only)<input value={adminSetupToken} onChange={(event) => setAdminSetupToken(event.target.value)} type="password" autoComplete="off" maxLength={256} /></label>}
         {(formError || error) && <div className="login-error" role="alert">{formError || error}</div>}
         {successMessage && <div className="login-success" role="status">{successMessage}</div>}
         {mode === "resetPassword" && !resetToken && !supabaseRecovery && <div className="login-error" role="alert">This reset link is missing its token.</div>}
         <button className="primary-button login-submit" type="submit" disabled={busy || (mode === "resetPassword" && !resetToken && !supabaseRecovery)}>{busy ? "Please wait…" : mode === "forgotPassword" ? "Send reset link" : mode === "resetPassword" ? "Update password" : mode === "signUp" ? "Create account" : secureLogin ? "Sign in" : "Continue"}</button>
         {secureLogin && mode === "signIn" && <button className="text-button" type="button" onClick={() => { setMode("forgotPassword"); setFormError(""); setSuccessMessage(""); }}>Forgot password?</button>}
-        {secureLogin && (mode === "signIn" || mode === "signUp") && <button className="text-button" type="button" onClick={() => { setMode(mode === "signIn" ? "signUp" : "signIn"); setFormError(""); setSuccessMessage(""); }}> {mode === "signIn" ? "Create an account" : "Back to sign in"}</button>}
-        {mode === "forgotPassword" && <button className="text-button" type="button" onClick={() => { setMode("signIn"); setFormError(""); setSuccessMessage(""); }}>Back to sign in</button>}
         <small>{supabaseAuth
-          ? "Supabase verifies your email and password. Use a unique password with at least 12 characters."
+          ? mode === "signUp" ? "Use at least 12 characters. Verify your email before signing in." : "Supabase verifies your email and password. Use a unique password with at least 12 characters."
           : secureLogin ? "Use a unique password with at least 12 characters." : "Local demo login. Password is optional in development."}</small>
+        {secureLogin && (mode === "signIn" || mode === "signUp") && <button className="text-button" type="button" onClick={() => { setMode(mode === "signIn" ? "signUp" : "signIn"); setFormError(""); setSuccessMessage(""); }}>{mode === "signIn" ? "Create an account" : "I already have an account"}</button>}
+        {mode === "forgotPassword" && <button className="text-button" type="button" onClick={() => { setMode("signIn"); setFormError(""); setSuccessMessage(""); }}>Back to sign in</button>}
+        {secureLogin && mode === "signUp" && <details className="login-admin-setup">
+          <summary>Administrator setup (optional)</summary>
+          <label>Setup token<input value={adminSetupToken} onChange={(event) => setAdminSetupToken(event.target.value)} type="password" autoComplete="off" maxLength={256} /></label>
+        </details>}
       </>}
     </form>
   </main>;
