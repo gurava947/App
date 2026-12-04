@@ -7,8 +7,10 @@ import { ChatsPage, NewMessageModal } from "./components/Chats";
 import { CallOverlay, CallsPage, LoginPage, ReelsPage, SettingsPage, UpdatesPage } from "./components/Pages";
 import { Icon } from "./components/Icon";
 import { ApiError, api, realtimeUrl } from "./services/api";
+import { getSupabaseClient, supabaseAuthEnabled } from "./services/supabase";
 import { useCallSession } from "./hooks/useCallSession";
 import { defaultChatTheme } from "./data/chatThemes";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Chat, ChatTheme, MessageKind, MessagePayloadInput, Page, User } from "./types";
 
 const userStorageKey = "inchat-local-user";
@@ -28,6 +30,16 @@ function locationError(error: unknown) {
     if (error.code === 3) return new Error("The browser timed out while finding your location.");
   }
   return error instanceof Error ? error : new Error("Could not read your location.");
+}
+
+async function exchangeSupabaseSession(client: SupabaseClient, accessToken: string): Promise<User> {
+  const { user } = await api.loginWithSupabase(accessToken);
+  const { error } = await client.auth.signOut({ scope: "local" });
+  if (error) {
+    await api.logout();
+    throw error;
+  }
+  return user;
 }
 
 function storedUser(): User | null {
@@ -60,7 +72,10 @@ function App() {
   const [search, setSearch] = useState("");
   const [draft, setDraft] = useState("");
   const [notificationsOn, setNotificationsOn] = useState(() => user ? localStorage.getItem(`inchat-notifications-${user.id}`) === "true" : false);
-  const [darkMode, setDarkMode] = useState(() => user ? localStorage.getItem(`inchat-theme-${user.id}`) === "dark" : false);
+  const [darkMode, setDarkMode] = useState(() => user
+    ? localStorage.getItem(`inchat-theme-${user.id}`) === "dark"
+    : window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const [supabaseRecovery, setSupabaseRecovery] = useState(() => new URLSearchParams(window.location.search).get("supabaseRecovery") === "1");
   const [showPresenceStatus, setShowPresenceStatus] = useState(() => user ? localStorage.getItem(presenceStatusStorageKey(user.id)) !== "false" : true);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [typingUserIds, setTypingUserIds] = useState<Set<string>>(() => new Set());
@@ -253,14 +268,40 @@ function App() {
     setShowPresenceStatus(localStorage.getItem(presenceStatusStorageKey(account.id)) !== "false");
     setUser(account);
     setPage("Chats");
+    setSupabaseRecovery(false);
     setServerError("");
   };
   const handleLogin = async (name: string, email: string, password: string) => {
+    const supabaseClient = await getSupabaseClient();
+    if (supabaseClient) {
+      const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
+      if (error) throw error;
+      const session = data.session;
+      if (!session) throw new Error("Supabase did not return a signed-in session.");
+      completeLogin(await exchangeSupabaseSession(supabaseClient, session.access_token));
+      return;
+    }
     const result = await api.login(name, email, password);
     completeLogin(result.user);
   };
   const handleSignup = async (name: string, email: string, password: string, adminSetupToken: string) => {
+    const supabaseClient = await getSupabaseClient();
+    if (supabaseClient) {
+      if (adminSetupToken.trim()) await api.claimSupabaseAdmin(email, adminSetupToken);
+      const { data: signupData, error } = await supabaseClient.auth.signUp({
+        email,
+        password,
+        options: { data: { name }, emailRedirectTo: window.location.origin },
+      });
+      if (error) throw error;
+      if (signupData.session) {
+        completeLogin(await exchangeSupabaseSession(supabaseClient, signupData.session.access_token));
+        return "Your account is ready. You are now signed in.";
+      }
+      return "Check your email for a verification link before signing in.";
+    }
     await api.signup(name, email, password, adminSetupToken);
+    return undefined;
   };
   const handleVerifyEmail = async (token: string) => {
     const result = await api.verifyEmail(token);
@@ -268,12 +309,80 @@ function App() {
     completeLogin(result.user);
   };
   const handlePasswordResetRequest = async (email: string) => {
+    const supabaseClient = await getSupabaseClient();
+    if (supabaseClient) {
+      const redirectTo = new URL(window.location.origin);
+      redirectTo.searchParams.set("supabaseRecovery", "1");
+      const { error } = await supabaseClient.auth.resetPasswordForEmail(email, { redirectTo: redirectTo.toString() });
+      if (error) throw error;
+      return "If an account exists for that email, Supabase will send a password reset link.";
+    }
     const result = await api.requestPasswordReset(email);
     return result.message;
   };
   const handlePasswordReset = async (token: string, password: string) => {
+    const supabaseClient = await getSupabaseClient();
+    if (supabaseClient) {
+      const { error } = await supabaseClient.auth.updateUser({ password });
+      if (error) throw error;
+      const { data, error: sessionError } = await supabaseClient.auth.getSession();
+      if (sessionError) throw sessionError;
+      if (!data.session) throw new Error("The Supabase password recovery session has expired. Request a new link.");
+      const account = await exchangeSupabaseSession(supabaseClient, data.session.access_token);
+      window.history.replaceState(null, "", window.location.pathname);
+      setSupabaseRecovery(false);
+      completeLogin(account);
+      return;
+    }
     await api.confirmPasswordReset(token, password);
   };
+
+  useEffect(() => {
+    if (!supabaseAuthEnabled) return;
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
+    void getSupabaseClient().then(async (supabaseClient) => {
+      if (!active || !supabaseClient) return;
+      const { data: { subscription } } = supabaseClient.auth.onAuthStateChange((event) => {
+        if (event === "PASSWORD_RECOVERY") setSupabaseRecovery(true);
+      });
+      unsubscribe = () => subscription.unsubscribe();
+
+      const { data, error } = await supabaseClient.auth.getSession();
+      if (!active) return;
+      if (error) {
+        setServerError("Could not restore the Supabase sign-in session.");
+        return;
+      }
+      const session = data.session;
+      if (!session) return;
+      if (new URLSearchParams(window.location.search).get("supabaseRecovery") === "1") {
+        setSupabaseRecovery(true);
+        return;
+      }
+      const savedUser = storedUser();
+      if (savedUser?.email.toLowerCase() === session.user.email?.toLowerCase()) {
+        const { error: signOutError } = await supabaseClient.auth.signOut({ scope: "local" });
+        if (signOutError) throw signOutError;
+        return;
+      }
+      try {
+        const account = await exchangeSupabaseSession(supabaseClient, session.access_token);
+        if (!active) return;
+        window.history.replaceState(null, "", window.location.pathname);
+        completeLogin(account);
+      } catch (sessionError) {
+        if (active) setServerError(sessionError instanceof Error ? sessionError.message : "Could not complete Supabase sign-in.");
+      }
+    }).catch(() => {
+      if (active) setServerError("Could not restore the Supabase sign-in session.");
+    });
+
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, []);
 
   const sendMessage = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -639,6 +748,15 @@ function App() {
     } catch (error) {
       notify(error instanceof Error ? `Sign-out could not reach the service: ${error.message}` : "Sign-out could not reach the service.");
     }
+    if (supabaseAuthEnabled) {
+      try {
+        const supabaseClient = await getSupabaseClient();
+        const { error } = await supabaseClient?.auth.signOut({ scope: "local" }) ?? {};
+        if (error) throw error;
+      } catch {
+        notify("Supabase sign-out could not be completed locally.");
+      }
+    }
     localStorage.removeItem(userStorageKey);
     setUser(null);
     setData(null);
@@ -646,14 +764,16 @@ function App() {
     setPage("Chats");
   };
 
-  if (!user) return <div className="app-shell"><LoginPage
+  if (!user) return <div className={`app-shell${darkMode ? " theme-dark" : ""}`}><LoginPage
     onLogin={handleLogin}
     onSignup={handleSignup}
     onVerifyEmail={handleVerifyEmail}
     onRequestPasswordReset={handlePasswordResetRequest}
     onResetPassword={handlePasswordReset}
     error={serverError}
-    secureLogin={import.meta.env.PROD}
+    secureLogin={import.meta.env.PROD || supabaseAuthEnabled}
+    supabaseAuth={supabaseAuthEnabled}
+    supabaseRecovery={supabaseRecovery}
   /></div>;
   if (!data) return <div className="app-shell loading-shell">
     <div className="loading-card"><span className="brand-mark">IN</span><strong>{serverError || "Connecting to shared INChat storage…"}</strong><button className="primary-button" onClick={() => void refresh(user.id)}>Retry connection</button><button className="text-button" onClick={signOut}>Sign out</button></div>

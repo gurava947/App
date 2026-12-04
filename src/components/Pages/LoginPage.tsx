@@ -1,15 +1,17 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 type LoginMode = "signIn" | "signUp" | "forgotPassword" | "verifyEmail" | "resetPassword";
 
-export function LoginPage({ onLogin, onSignup, onVerifyEmail, onRequestPasswordReset, onResetPassword, error, secureLogin }: {
+export function LoginPage({ onLogin, onSignup, onVerifyEmail, onRequestPasswordReset, onResetPassword, error, secureLogin, supabaseAuth, supabaseRecovery }: {
   onLogin: (name: string, email: string, password: string) => Promise<void>;
-  onSignup: (name: string, email: string, password: string, adminSetupToken: string) => Promise<void>;
+  onSignup: (name: string, email: string, password: string, adminSetupToken: string) => Promise<string | void>;
   onVerifyEmail: (token: string) => Promise<void>;
   onRequestPasswordReset: (email: string) => Promise<string>;
   onResetPassword: (token: string, password: string) => Promise<void>;
   error: string;
   secureLogin: boolean;
+  supabaseAuth: boolean;
+  supabaseRecovery: boolean;
 }) {
   const search = new URLSearchParams(window.location.search);
   const verificationToken = search.get("verify") ?? "";
@@ -19,10 +21,14 @@ export function LoginPage({ onLogin, onSignup, onVerifyEmail, onRequestPasswordR
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [adminSetupToken, setAdminSetupToken] = useState("");
-  const [mode, setMode] = useState<LoginMode>(verificationToken ? "verifyEmail" : resetToken ? "resetPassword" : "signIn");
+  const [mode, setMode] = useState<LoginMode>(verificationToken ? "verifyEmail" : resetToken || supabaseRecovery ? "resetPassword" : "signIn");
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
+
+  useEffect(() => {
+    if (supabaseRecovery) setMode("resetPassword");
+  }, [supabaseRecovery]);
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -43,8 +49,8 @@ export function LoginPage({ onLogin, onSignup, onVerifyEmail, onRequestPasswordR
         setMode("signIn");
         setSuccessMessage("Password updated. Sign in with your new password.");
       } else if (mode === "signUp") {
-        await onSignup(name.trim(), email.trim(), password, adminSetupToken);
-        setSuccessMessage("If this email can be registered, a verification link will arrive in its inbox.");
+        const message = await onSignup(name.trim(), email.trim(), password, adminSetupToken);
+        setSuccessMessage(message ?? "If this email can be registered, a verification link will arrive in its inbox.");
       } else {
         await onLogin(name.trim(), email.trim(), password);
       }
@@ -85,12 +91,14 @@ export function LoginPage({ onLogin, onSignup, onVerifyEmail, onRequestPasswordR
         {secureLogin && mode === "signUp" && <label>Administrator setup token (admin accounts only)<input value={adminSetupToken} onChange={(event) => setAdminSetupToken(event.target.value)} type="password" autoComplete="off" maxLength={256} /></label>}
         {(formError || error) && <div className="login-error" role="alert">{formError || error}</div>}
         {successMessage && <div className="login-success" role="status">{successMessage}</div>}
-        {mode === "resetPassword" && !resetToken && <div className="login-error" role="alert">This reset link is missing its token.</div>}
-        <button className="primary-button login-submit" type="submit" disabled={busy || (mode === "resetPassword" && !resetToken)}>{busy ? "Please wait…" : mode === "forgotPassword" ? "Send reset link" : mode === "resetPassword" ? "Update password" : mode === "signUp" ? "Create account" : secureLogin ? "Sign in" : "Continue"}</button>
+        {mode === "resetPassword" && !resetToken && !supabaseRecovery && <div className="login-error" role="alert">This reset link is missing its token.</div>}
+        <button className="primary-button login-submit" type="submit" disabled={busy || (mode === "resetPassword" && !resetToken && !supabaseRecovery)}>{busy ? "Please wait…" : mode === "forgotPassword" ? "Send reset link" : mode === "resetPassword" ? "Update password" : mode === "signUp" ? "Create account" : secureLogin ? "Sign in" : "Continue"}</button>
         {secureLogin && mode === "signIn" && <button className="text-button" type="button" onClick={() => { setMode("forgotPassword"); setFormError(""); setSuccessMessage(""); }}>Forgot password?</button>}
         {secureLogin && (mode === "signIn" || mode === "signUp") && <button className="text-button" type="button" onClick={() => { setMode(mode === "signIn" ? "signUp" : "signIn"); setFormError(""); setSuccessMessage(""); }}> {mode === "signIn" ? "Create an account" : "Back to sign in"}</button>}
         {mode === "forgotPassword" && <button className="text-button" type="button" onClick={() => { setMode("signIn"); setFormError(""); setSuccessMessage(""); }}>Back to sign in</button>}
-        <small>{secureLogin ? "Use a unique password with at least 12 characters." : "Local demo login. Password is optional in development."}</small>
+        <small>{supabaseAuth
+          ? "Supabase verifies your email and password. Use a unique password with at least 12 characters."
+          : secureLogin ? "Use a unique password with at least 12 characters." : "Local demo login. Password is optional in development."}</small>
       </>}
     </form>
   </main>;

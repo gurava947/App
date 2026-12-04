@@ -78,6 +78,14 @@ export const api = {
     method: "POST",
     body: JSON.stringify({ name, email, password }),
   }),
+  loginWithSupabase: (accessToken: string) => request<{ user: User }>("/supabase/session", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}` },
+  }),
+  claimSupabaseAdmin: (email: string, adminSetupToken: string) => request<{ claimPending: boolean }>("/supabase/admin-claims", {
+    method: "POST",
+    body: JSON.stringify({ email, adminSetupToken }),
+  }),
   signup: (name: string, email: string, password: string, adminSetupToken?: string) => request<{ verificationRequired: boolean }>("/signup", {
     method: "POST",
     body: JSON.stringify({ name, email, password, adminSetupToken }),

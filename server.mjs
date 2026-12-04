@@ -3,13 +3,37 @@ import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSyn
 import { createServer } from "node:http";
 import { basename, extname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { config as loadDotEnv } from "dotenv";
 import express from "express";
 import { Server } from "socket.io";
+
+loadDotEnv({ path: ".env.local" });
 
 const isProduction = process.env.NODE_ENV === "production";
 const port = Number(process.env.INCHAT_PORT ?? process.env.PORT ?? 3005);
 const databasePath = resolve(process.env.INCHAT_DB_PATH ?? "data/inchat.sqlite");
 const uploadsDirectory = resolve(process.env.INCHAT_UPLOAD_DIR ?? "data/uploads");
+const configuredSupabaseUrl = (process.env.INCHAT_SUPABASE_URL ?? process.env.VITE_SUPABASE_URL ?? "").trim().replace(/\/+$/, "");
+const supabasePublishableKey = (process.env.INCHAT_SUPABASE_PUBLISHABLE_KEY ?? process.env.VITE_SUPABASE_PUBLISHABLE_KEY ?? "").trim();
+if (Boolean(configuredSupabaseUrl) !== Boolean(supabasePublishableKey)) {
+  throw new Error("Configure both INCHAT_SUPABASE_URL and INCHAT_SUPABASE_PUBLISHABLE_KEY.");
+}
+let supabaseOrigin = "";
+if (configuredSupabaseUrl) {
+  let parsedSupabaseUrl;
+  try {
+    parsedSupabaseUrl = new URL(configuredSupabaseUrl);
+  } catch {
+    throw new Error("INCHAT_SUPABASE_URL must be an absolute Supabase origin.");
+  }
+  const isLoopback = ["localhost", "127.0.0.1", "::1"].includes(parsedSupabaseUrl.hostname);
+  if (!["http:", "https:"].includes(parsedSupabaseUrl.protocol) || parsedSupabaseUrl.origin !== configuredSupabaseUrl
+    || (isProduction && parsedSupabaseUrl.protocol !== "https:" && !isLoopback)) {
+    throw new Error("INCHAT_SUPABASE_URL must be an origin; production Supabase URLs must use HTTPS.");
+  }
+  supabaseOrigin = parsedSupabaseUrl.origin;
+}
+const supabaseAuthEnabled = Boolean(supabaseOrigin && supabasePublishableKey);
 const trustProxyHops = Number(process.env.INCHAT_TRUST_PROXY_HOPS ?? 0);
 if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0 || trustProxyHops > 10) {
   throw new Error("INCHAT_TRUST_PROXY_HOPS must be an integer between 0 and 10.");
@@ -60,6 +84,7 @@ database.exec(`
     email TEXT NOT NULL UNIQUE COLLATE NOCASE,
     name TEXT NOT NULL,
     password_hash TEXT,
+    supabase_id TEXT,
     is_admin INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   );
@@ -88,6 +113,11 @@ database.exec(`
     key_hash TEXT PRIMARY KEY,
     attempts INTEGER NOT NULL,
     window_started_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS supabase_admin_claims (
+    email TEXT PRIMARY KEY COLLATE NOCASE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -131,7 +161,9 @@ database.exec(`
 `);
 const userColumns = new Set(database.prepare("PRAGMA table_info(users)").all().map((column) => column.name));
 if (!userColumns.has("password_hash")) database.exec("ALTER TABLE users ADD COLUMN password_hash TEXT");
+if (!userColumns.has("supabase_id")) database.exec("ALTER TABLE users ADD COLUMN supabase_id TEXT");
 if (!userColumns.has("is_admin")) database.exec("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0");
+database.exec("CREATE UNIQUE INDEX IF NOT EXISTS users_supabase_id_idx ON users(supabase_id) WHERE supabase_id IS NOT NULL");
 database.exec("CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id, expires_at)");
 const callColumns = new Set(database.prepare("PRAGMA table_info(calls)").all().map((column) => column.name));
 if (!callColumns.has("status")) database.exec("ALTER TABLE calls ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'");
@@ -331,12 +363,14 @@ app.use((request, response, next) => {
     response.setHeader("Vary", "Origin");
   }
   response.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-  response.setHeader("Access-Control-Allow-Headers", "Content-Type, X-User-Id, X-File-Name");
+  response.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, X-User-Id, X-File-Name");
   if (request.method === "OPTIONS") return response.sendStatus(204);
   next();
 });
 
 const userById = database.prepare("SELECT id, email, name, is_admin AS isAdmin, created_at AS createdAt FROM users WHERE id = ?");
+const userByEmail = database.prepare("SELECT id, email, name, supabase_id AS supabaseId, is_admin AS isAdmin, created_at AS createdAt FROM users WHERE email = ?");
+const userBySupabaseId = database.prepare("SELECT id, email, name, supabase_id AS supabaseId, is_admin AS isAdmin, created_at AS createdAt FROM users WHERE supabase_id = ?");
 const sessionByToken = database.prepare(`
   SELECT sessions.user_id AS userId, users.email
   FROM sessions JOIN users ON users.id = sessions.user_id
@@ -464,7 +498,7 @@ io.use((socket, next) => {
   next();
 });
 app.use("/api", (request, response, next) => {
-  if (["/login", "/signup", "/verify-email", "/password-reset", "/password-reset/confirm", "/logout", "/health"].includes(request.path)) return next();
+  if (["/login", "/signup", "/verify-email", "/password-reset", "/password-reset/confirm", "/supabase/session", "/supabase/admin-claims", "/logout", "/health"].includes(request.path)) return next();
   const token = readSessionToken(request);
   const session = token ? sessionByToken.get(hashSessionToken(token), new Date().toISOString()) : null;
   if (!session) return response.status(401).json({ error: "Please sign in to continue." });
@@ -826,7 +860,155 @@ function deliverIncomingCall(call) {
 
 app.get("/api/health", (_request, response) => response.json({ status: "ok" }));
 
+app.post("/api/supabase/admin-claims", (request, response) => {
+  if (!supabaseAuthEnabled || !adminSetupToken) {
+    return response.status(503).json({ error: "Supabase administrator setup is not configured." });
+  }
+  const email = typeof request.body.email === "string" ? request.body.email.trim().toLowerCase() : "";
+  const submittedSetupToken = typeof request.body.adminSetupToken === "string" ? request.body.adminSetupToken : "";
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return response.status(400).json({ error: "Enter the configured administrator email." });
+  }
+  const retryAfter = consumeAuthAttempt("supabase-admin-claim", email, request, 5, 60 * 60 * 1000);
+  if (retryAfter) {
+    response.setHeader("Retry-After", String(retryAfter));
+    return response.status(429).json({ error: "Too many administrator setup attempts. Try again later." });
+  }
+  if (!adminEmails.has(email) || !matchesSecret(submittedSetupToken, adminSetupToken)) {
+    return response.status(403).json({ error: "Administrator account setup requires the configured email and setup token." });
+  }
+
+  const createdAt = new Date();
+  const expiresAt = new Date(createdAt.getTime() + 24 * 60 * 60 * 1000).toISOString();
+  database.prepare(`
+    INSERT INTO supabase_admin_claims (email, created_at, expires_at) VALUES (?, ?, ?)
+    ON CONFLICT(email) DO UPDATE SET created_at = excluded.created_at, expires_at = excluded.expires_at
+  `).run(email, createdAt.toISOString(), expiresAt);
+  clearAuthAttempts("supabase-admin-claim", email, request);
+  response.status(202).json({ claimPending: true });
+});
+
+app.post("/api/supabase/session", async (request, response) => {
+  if (!supabaseAuthEnabled) {
+    return response.status(503).json({ error: "Supabase authentication is not configured on the API service." });
+  }
+  const authorization = request.get("authorization") ?? "";
+  const bearerMatch = authorization.match(/^Bearer ([A-Za-z0-9._~-]{20,8192})$/);
+  if (!bearerMatch) return response.status(401).json({ error: "Sign in with Supabase to continue." });
+  const ipRetryAfter = consumeAuthAttempt("supabase-session-ip", "", request, 30, 15 * 60 * 1000);
+  if (ipRetryAfter) {
+    response.setHeader("Retry-After", String(ipRetryAfter));
+    return response.status(429).json({ error: "Too many sign-in attempts. Try again later." });
+  }
+
+  let supabaseResponse;
+  try {
+    supabaseResponse = await fetch(`${supabaseOrigin}/auth/v1/user`, {
+      headers: {
+        apikey: supabasePublishableKey,
+        Authorization: `Bearer ${bearerMatch[1]}`,
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch {
+    console.error("Could not reach the configured Supabase Auth service.");
+    return response.status(503).json({ error: "Supabase authentication is temporarily unavailable." });
+  }
+  if (supabaseResponse.status === 401 || supabaseResponse.status === 403) {
+    supabaseResponse.body?.cancel();
+    return response.status(401).json({ error: "Your Supabase session is invalid or expired. Sign in again." });
+  }
+  if (!supabaseResponse.ok) {
+    console.error(`Supabase Auth rejected user verification with status ${supabaseResponse.status}.`);
+    supabaseResponse.body?.cancel();
+    return response.status(503).json({ error: "Supabase authentication is temporarily unavailable." });
+  }
+
+  let supabaseUser;
+  try {
+    supabaseUser = await supabaseResponse.json();
+  } catch {
+    console.error("Supabase Auth returned an invalid user response.");
+    return response.status(503).json({ error: "Supabase authentication is temporarily unavailable." });
+  }
+  const supabaseId = typeof supabaseUser.id === "string" ? supabaseUser.id : "";
+  const email = typeof supabaseUser.email === "string" ? supabaseUser.email.trim().toLowerCase() : "";
+  if (!supabaseId || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !supabaseUser.email_confirmed_at) {
+    return response.status(403).json({ error: "Verify your Supabase email address before signing in." });
+  }
+
+  const retryAfter = consumeAuthAttempt("supabase-session", email, request, 10, 15 * 60 * 1000);
+  if (retryAfter) {
+    response.setHeader("Retry-After", String(retryAfter));
+    return response.status(429).json({ error: "Too many sign-in attempts. Try again later." });
+  }
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const nameFromMetadata = supabaseUser.user_metadata && typeof supabaseUser.user_metadata === "object"
+    ? (supabaseUser.user_metadata.full_name ?? supabaseUser.user_metadata.name)
+    : "";
+  const name = typeof nameFromMetadata === "string" && nameFromMetadata.trim()
+    ? nameFromMetadata.trim().slice(0, 60)
+    : email.slice(0, email.indexOf("@")).slice(0, 60);
+  let userId;
+  database.prepare("DELETE FROM supabase_admin_claims WHERE expires_at <= ?").run(nowIso);
+  const adminClaim = database.prepare("SELECT email FROM supabase_admin_claims WHERE email = ? AND expires_at > ?").get(email, nowIso);
+  const claimAdmin = Boolean(adminClaim && adminEmails.has(email));
+
+  try {
+    database.exec("BEGIN IMMEDIATE");
+    const linkedUser = userBySupabaseId.get(supabaseId);
+    const emailUser = userByEmail.get(email);
+    if (linkedUser && emailUser && linkedUser.id !== emailUser.id) {
+      database.exec("ROLLBACK");
+      return response.status(409).json({ error: "This Supabase account conflicts with an existing INChat account." });
+    }
+    if (emailUser?.supabaseId && emailUser.supabaseId !== supabaseId) {
+      database.exec("ROLLBACK");
+      return response.status(409).json({ error: "This email is already linked to another Supabase account." });
+    }
+
+    if (linkedUser) {
+      userId = linkedUser.id;
+      if (linkedUser.email.toLowerCase() !== email || (claimAdmin && linkedUser.isAdmin !== 1)) {
+        database.prepare("UPDATE users SET email = ?, is_admin = CASE WHEN ? THEN 1 ELSE is_admin END WHERE id = ?")
+          .run(email, claimAdmin ? 1 : 0, userId);
+      }
+    } else if (emailUser) {
+      userId = emailUser.id;
+      database.prepare("UPDATE users SET supabase_id = ?, is_admin = CASE WHEN ? THEN 1 ELSE is_admin END WHERE id = ?")
+        .run(supabaseId, claimAdmin ? 1 : 0, userId);
+    } else {
+      userId = randomUUID();
+      database.prepare("INSERT INTO users (id, email, name, password_hash, supabase_id, is_admin, created_at) VALUES (?, ?, ?, NULL, ?, ?, ?)")
+        .run(userId, email, name, supabaseId, claimAdmin ? 1 : 0, nowIso);
+    }
+    if (claimAdmin) database.prepare("DELETE FROM supabase_admin_claims WHERE email = ?").run(email);
+    database.exec("COMMIT");
+  } catch (error) {
+    try {
+      database.exec("ROLLBACK");
+    } catch {}
+    if (error?.code === "ERR_SQLITE_CONSTRAINT_UNIQUE") {
+      return response.status(409).json({ error: "This Supabase account is already linked to another INChat account." });
+    }
+    console.error("Could not link the verified Supabase account to INChat.");
+    return response.status(500).json({ error: "Could not create an INChat session." });
+  }
+
+  clearAuthAttempts("supabase-session", email, request);
+  clearAuthAttempts("supabase-session-ip", "", request);
+  createSession(userId, response);
+  const user = userById.get(userId);
+  response.json({ user: publicUser(user) });
+  io.emit("data:changed", { type: "user", userId });
+});
+
 app.post("/api/login", (request, response) => {
+  if (isProduction && supabaseAuthEnabled) {
+    return response.status(410).json({ error: "Use Supabase to sign in to this service." });
+  }
   const name = typeof request.body.name === "string" ? request.body.name.trim() : "";
   const email = typeof request.body.email === "string" ? request.body.email.trim().toLowerCase() : "";
   const password = typeof request.body.password === "string" ? request.body.password : "";
@@ -860,6 +1042,9 @@ app.post("/api/login", (request, response) => {
 });
 
 app.post("/api/signup", async (request, response) => {
+  if (isProduction && supabaseAuthEnabled) {
+    return response.status(410).json({ error: "Use Supabase to create an account on this service." });
+  }
   const name = typeof request.body.name === "string" ? request.body.name.trim() : "";
   const email = typeof request.body.email === "string" ? request.body.email.trim().toLowerCase() : "";
   const password = typeof request.body.password === "string" ? request.body.password : "";
@@ -916,6 +1101,9 @@ app.post("/api/signup", async (request, response) => {
 });
 
 app.post("/api/verify-email", (request, response) => {
+  if (isProduction && supabaseAuthEnabled) {
+    return response.status(410).json({ error: "Use the verification link sent by Supabase." });
+  }
   const token = typeof request.body.token === "string" ? request.body.token : "";
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
     return response.status(400).json({ error: "This verification link is invalid or expired. Start sign-up again." });
@@ -947,6 +1135,9 @@ app.post("/api/verify-email", (request, response) => {
 });
 
 app.post("/api/password-reset", async (request, response) => {
+  if (isProduction && supabaseAuthEnabled) {
+    return response.status(410).json({ error: "Use Supabase to request a password reset." });
+  }
   const email = typeof request.body.email === "string" ? request.body.email.trim().toLowerCase() : "";
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return response.status(200).json({ message: "If an account exists for that email, a reset link will be sent." });
@@ -988,6 +1179,9 @@ app.post("/api/password-reset", async (request, response) => {
 });
 
 app.post("/api/password-reset/confirm", (request, response) => {
+  if (isProduction && supabaseAuthEnabled) {
+    return response.status(410).json({ error: "Use Supabase to update your password." });
+  }
   const token = typeof request.body.token === "string" ? request.body.token : "";
   const password = typeof request.body.password === "string" ? request.body.password : "";
   if (password.length < 12 || password.length > 256) {

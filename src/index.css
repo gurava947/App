@@ -39,6 +39,7 @@ button:disabled { cursor: not-allowed; }
 .material-symbols-rounded { display: inline-flex; align-items: center; justify-content: center; font-family: 'Material Symbols Rounded'; font-weight: normal; font-style: normal; line-height: 1; letter-spacing: normal; text-transform: none; white-space: nowrap; word-wrap: normal; direction: ltr; font-feature-settings: 'liga'; -webkit-font-feature-settings: 'liga'; -webkit-font-smoothing: antialiased; font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24; }
 .app-shell.theme-dark { --ink: #e7f0e9; --muted: #93a59a; --line: #26382d; --card: #16251c; --app-bg: #0f1a13; --green-soft: #1c3828; --green-faint: #14231a; --shadow: 0 12px 36px rgba(0, 0, 0, .18); }
 .login-screen, .loading-shell { min-height: 100vh; padding: 24px; display: grid; place-items: center; background: radial-gradient(ellipse at 50% 0%, #e6f5eb, transparent 55%), var(--app-bg); }
+.theme-dark .login-screen { background: radial-gradient(ellipse at 50% 0%, #183a28, transparent 55%), var(--app-bg); }
 .login-card, .loading-card { width: min(430px, 100%); padding: 34px; display: flex; flex-direction: column; align-items: flex-start; gap: 16px; border: 1px solid var(--line); border-radius: 24px; background: var(--card); box-shadow: var(--shadow); }
 .login-mark { width: 48px; height: 48px; margin-bottom: 5px; }
 .login-card h1 { margin: -8px 0 0; color: var(--ink); font: 800 25px/1.2 'Roboto', sans-serif; letter-spacing: -.8px; }
@@ -50,6 +51,8 @@ button:disabled { cursor: not-allowed; }
 .login-error, .connection-banner { color: #b54747; font-size: 11px; }
 .login-error { padding: 10px 12px; border-radius: 10px; background: #fff0ef; }
 .login-success { width: 100%; padding: 10px 12px; border-radius: 10px; background: #e8f5ed; color: #247748; font-size: 11px; line-height: 1.5; }
+.theme-dark .login-error { color: #ffaaa3; background: #382326; }
+.theme-dark .login-success { color: #a4e3b7; background: #1b3426; }
 .loading-card { align-items: center; text-align: center; }
 .loading-card > strong { color: var(--ink); font-size: 12px; }
 .text-button { padding: 5px 10px; border: 0; background: transparent; color: var(--muted); font-size: 10px; cursor: pointer; }

@@ -67,6 +67,8 @@ before(async () => {
       INCHAT_ADMIN_SETUP_TOKEN: "admin-setup-secret",
       INCHAT_ALLOWED_ORIGINS: "https://chat.example.vercel.app",
       INCHAT_COOKIE_SAME_SITE: "None",
+      INCHAT_SUPABASE_URL: "",
+      INCHAT_SUPABASE_PUBLISHABLE_KEY: "",
       RESEND_API_KEY: "",
       INCHAT_EMAIL_FROM: "",
       INCHAT_PUBLIC_URL: "",
@@ -210,6 +212,14 @@ test("rejects requests from an unrelated browser origin", async () => {
   }
 });
 
+test("refuses Supabase session exchange when the API provider is not configured", async () => {
+  const response = await fetch(`${serviceUrl}/api/supabase/session`, {
+    method: "POST",
+    headers: { Authorization: "Bearer test-access-token-long-enough" },
+  });
+  assert.equal(response.status, 503);
+});
+
 test("allows a configured Vercel origin for credentialed API requests", async () => {
   const origin = "https://chat.example.vercel.app";
   const response = await fetch(`${serviceUrl}/api/health`, { headers: { Origin: origin } });
@@ -222,12 +232,13 @@ test("allows a configured Vercel origin for credentialed API requests", async ()
     headers: {
       Origin: origin,
       "Access-Control-Request-Method": "POST",
-      "Access-Control-Request-Headers": "content-type",
+      "Access-Control-Request-Headers": "authorization,content-type",
     },
   });
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get("access-control-allow-origin"), origin);
   assert.equal(preflight.headers.get("access-control-allow-credentials"), "true");
+  assert.match(preflight.headers.get("access-control-allow-headers") ?? "", /authorization/i);
 });
 
 test("rejects wildcard origins in production configuration", () => {
@@ -241,6 +252,8 @@ test("rejects wildcard origins in production configuration", () => {
         NODE_ENV: "production",
         INCHAT_DB_PATH: join(configDirectory, "inchat.sqlite"),
         INCHAT_UPLOAD_DIR: join(configDirectory, "uploads"),
+        INCHAT_SUPABASE_URL: "",
+        INCHAT_SUPABASE_PUBLISHABLE_KEY: "",
         INCHAT_ALLOWED_ORIGINS: "https://*.example.vercel.app",
       },
     });
@@ -281,6 +294,8 @@ test("verifies new accounts and resets passwords through mocked email delivery",
       INCHAT_UPLOAD_DIR: join(mailDirectory, "uploads"),
       INCHAT_ADMIN_EMAILS: "admin@example.test",
       INCHAT_ADMIN_SETUP_TOKEN: "admin-setup-secret",
+      INCHAT_SUPABASE_URL: "",
+      INCHAT_SUPABASE_PUBLISHABLE_KEY: "",
       RESEND_API_KEY: "test-resend-key",
       INCHAT_EMAIL_FROM: "INChat <no-reply@example.test>",
       INCHAT_PUBLIC_URL: "https://chat.example.test",

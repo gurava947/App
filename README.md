@@ -31,7 +31,7 @@ The app can be built as one same-origin web/API/Socket.IO container. SQLite and 
 docker compose up --build
 ```
 
-Open `http://localhost:3005`. Compose creates a named `inchat-data` volume so the database and uploads survive container replacement. For production, configure `INCHAT_ADMIN_EMAILS` as a comma-separated list of administrator account emails, set a strong `INCHAT_ADMIN_SETUP_TOKEN`, and provide `RESEND_API_KEY`, `INCHAT_EMAIL_FROM`, and `INCHAT_PUBLIC_URL` in the host's secret/configuration settings. `INCHAT_PUBLIC_URL` must be the canonical public HTTPS app URL; it is used for email links and is never inferred from request headers. Resend must be configured with a verified sender domain before email verification and password recovery can work. If the service is behind a trusted reverse proxy, set `INCHAT_TRUST_PROXY_HOPS` to the exact number of trusted proxy hops (only when the proxy overwrites forwarded headers); it defaults to `0`. A new configured admin account cannot be claimed without the setup token; after setup, it uses its password. Without a configured admin, shared storage inspection and global clearing are unavailable. Production accounts use passwords of at least 12 characters; password hashes are stored with scrypt and sessions use HttpOnly, SameSite cookies. API and Socket.IO identity is derived from the session, not the user ID supplied by the browser.
+Open `http://localhost:3005`. Compose creates a named `inchat-data` volume so the database and uploads survive container replacement. For production, configure `INCHAT_ADMIN_EMAILS` as a comma-separated list of administrator account emails and set a strong `INCHAT_ADMIN_SETUP_TOKEN` in the host's secret/configuration settings. `INCHAT_PUBLIC_URL` must be the canonical public HTTPS app URL; it is used for email links and is never inferred from request headers. When Supabase Auth is enabled, its verified email provider handles sign-up and recovery links. The legacy authentication flow requires `RESEND_API_KEY` and `INCHAT_EMAIL_FROM` with a verified sender domain. If the service is behind a trusted reverse proxy, set `INCHAT_TRUST_PROXY_HOPS` to the exact number of trusted proxy hops (only when the proxy overwrites forwarded headers); it defaults to `0`. A new configured admin account cannot be claimed without the setup token; after setup, it uses its password. Without a configured admin, shared storage inspection and global clearing are unavailable. Production accounts require passwords of at least 12 characters. Supabase Auth manages Supabase passwords; legacy-mode passwords are hashed with scrypt. App sessions use HttpOnly, SameSite cookies. API and Socket.IO identity is derived from the session, not the user ID supplied by the browser.
 
 ## Vercel frontend with a persistent API
 
@@ -39,11 +39,14 @@ Open `http://localhost:3005`. Compose creates a named `inchat-data` volume so th
 
 Vercel does not host this app's durable SQLite database, uploaded files, or long-running Socket.IO server. Deploy the existing `Dockerfile` to a separate Node/Docker host that supports WebSockets and a persistent `/data` volume. Then configure these API-host settings:
 
+- `INCHAT_SUPABASE_URL` and `INCHAT_SUPABASE_PUBLISHABLE_KEY`: the Supabase project URL and its publishable key. The API verifies Supabase access tokens with the public key; never provide a service-role key.
 - `INCHAT_PUBLIC_URL`: exact Vercel/custom frontend HTTPS URL used in email links.
 - `INCHAT_ALLOWED_ORIGINS`: comma-separated, exact HTTPS frontend origins, including any Vercel Preview origins that need access. Wildcards are rejected.
 - `INCHAT_COOKIE_SAME_SITE`: use `None` for a cross-site frontend/API pair; cookies are then `Secure` in production. For reliable browser authentication, prefer frontend and API custom domains under the same registrable domain and keep `Lax`.
 - `INCHAT_TRUST_PROXY_HOPS`: exact trusted proxy count for the API host.
 - Keep `/data` on a durable volume and configure the email/admin settings from the container section above.
+
+For Supabase Auth, set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` in the Vercel project. These are public client settings. Set the Supabase project Site URL to the canonical frontend HTTPS URL and allow the production, preview, and local development redirect URLs in Supabase Auth settings. Email confirmation is required by the app; configure a production SMTP sender and its verified domain in Supabase before enabling public registration. Supabase provides identity, email verification, and password recovery; app content remains in SQLite and live application events continue through Socket.IO.
 
 Local development keeps using the Vite `/api` and Socket.IO proxies when `VITE_API_ORIGIN` is empty. The production frontend uses the configured API origin for API calls, uploads, media, chat events, and call signaling.
 
@@ -51,7 +54,7 @@ Local development keeps using the Vite `/api` and Socket.IO proxies when `VITE_A
 
 This is a hardened deployment foundation, **not yet production-ready for public users**:
 
-- Production sign-up requires Resend configuration and a verified sending domain. Until those host settings are provisioned and tested, public sign-up and password recovery intentionally remain unavailable.
+- When Supabase Auth is configured, public sign-up and password recovery require its email provider, redirect allowlist, and a production SMTP sender. The legacy authentication flow instead requires Resend configuration and a verified sending domain.
 - Authentication endpoints have per-email throttling; add hosting-edge abuse controls and monitor provider limits before opening registration broadly.
 - Calls have no STUN/TURN configuration, so peer-to-peer calls may fail across NATs, carrier networks, or restrictive firewalls.
 - Production hosting must provide HTTPS, a durable `/data` volume, backups, and monitoring. Vercel serves only the frontend; the Express API, SQLite database, media files, and Socket.IO signaling must stay on the separate persistent API host described above.
