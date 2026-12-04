@@ -1,5 +1,6 @@
 node_modules/
 dist/
+.vercel/
 _source_inspection/
 *.tsbuildinfo
 .env

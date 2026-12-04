@@ -1,14 +1,31 @@
-import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { basename, extname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import express from "express";
 import { Server } from "socket.io";
 
-const port = Number(process.env.INCHAT_PORT ?? 3005);
+const isProduction = process.env.NODE_ENV === "production";
+const port = Number(process.env.INCHAT_PORT ?? process.env.PORT ?? 3005);
 const databasePath = resolve(process.env.INCHAT_DB_PATH ?? "data/inchat.sqlite");
 const uploadsDirectory = resolve(process.env.INCHAT_UPLOAD_DIR ?? "data/uploads");
+const trustProxyHops = Number(process.env.INCHAT_TRUST_PROXY_HOPS ?? 0);
+if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0 || trustProxyHops > 10) {
+  throw new Error("INCHAT_TRUST_PROXY_HOPS must be an integer between 0 and 10.");
+}
+const sessionCookieName = "inchat_session";
+const sessionLifetimeSeconds = 60 * 60 * 24 * 30;
+const configuredCookieSameSite = (process.env.INCHAT_COOKIE_SAME_SITE ?? "lax").trim().toLowerCase();
+const sessionCookieSameSite = new Map([["lax", "Lax"], ["strict", "Strict"], ["none", "None"]]).get(configuredCookieSameSite);
+if (!sessionCookieSameSite) {
+  throw new Error("INCHAT_COOKIE_SAME_SITE must be Lax, Strict, or None.");
+}
+const adminEmails = new Set((process.env.INCHAT_ADMIN_EMAILS ?? "").split(",").map((email) => email.trim().toLowerCase()).filter(Boolean));
+const adminSetupToken = process.env.INCHAT_ADMIN_SETUP_TOKEN ?? "";
+const resendApiKey = process.env.RESEND_API_KEY ?? "";
+const emailFrom = process.env.INCHAT_EMAIL_FROM ?? "";
+const publicUrl = process.env.INCHAT_PUBLIC_URL ?? "";
 const validBubbleThemes = new Set([
   "featured-1", "featured-2", "featured-3", "featured-4",
   "nature-1", "nature-2", "nature-3", "nature-4",
@@ -42,7 +59,35 @@ database.exec(`
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE COLLATE NOCASE,
     name TEXT NOT NULL,
+    password_hash TEXT,
+    is_admin INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS pending_signups (
+    email TEXT PRIMARY KEY COLLATE NOCASE,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    token_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS auth_throttles (
+    key_hash TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL,
+    window_started_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,6 +129,10 @@ database.exec(`
   CREATE UNIQUE INDEX IF NOT EXISTS one_pending_request_per_direction_idx
     ON connection_requests(sender_id, recipient_id) WHERE status = 'pending';
 `);
+const userColumns = new Set(database.prepare("PRAGMA table_info(users)").all().map((column) => column.name));
+if (!userColumns.has("password_hash")) database.exec("ALTER TABLE users ADD COLUMN password_hash TEXT");
+if (!userColumns.has("is_admin")) database.exec("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0");
+database.exec("CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id, expires_at)");
 const callColumns = new Set(database.prepare("PRAGMA table_info(calls)").all().map((column) => column.name));
 if (!callColumns.has("status")) database.exec("ALTER TABLE calls ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'");
 if (!callColumns.has("accepted_at")) database.exec("ALTER TABLE calls ADD COLUMN accepted_at TEXT");
@@ -217,6 +266,7 @@ database.exec(`
 `);
 
 const app = express();
+app.set("trust proxy", trustProxyHops);
 const httpServer = createServer(app);
 const lanHost = process.env.INCHAT_LAN_HOST?.trim();
 if (lanHost) {
@@ -228,15 +278,41 @@ if (lanHost) {
       || (octets[0] === 192 && octets[1] === 168));
   if (!isPrivateIpv4) throw new Error("INCHAT_LAN_HOST must be a private IPv4 address.");
 }
-const allowedOrigins = new Set([
+const allowedOrigins = new Set(isProduction ? [] : [
   "http://localhost:3001",
   "http://localhost:3002",
   "http://127.0.0.1:3001",
   "http://127.0.0.1:3002",
 ]);
-if (lanHost) allowedOrigins.add(`http://${lanHost}:3001`);
+if (!isProduction && lanHost) allowedOrigins.add(`http://${lanHost}:3001`);
+for (const origin of (process.env.INCHAT_ALLOWED_ORIGINS ?? "").split(",").map((value) => value.trim()).filter(Boolean)) {
+  let parsedOrigin;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    throw new Error("INCHAT_ALLOWED_ORIGINS must contain comma-separated origins.");
+  }
+  if (origin.includes("*") || parsedOrigin.origin !== origin || (isProduction && parsedOrigin.protocol !== "https:")) {
+    throw new Error("INCHAT_ALLOWED_ORIGINS must contain exact origins without wildcards or paths; production origins must use HTTPS.");
+  }
+  allowedOrigins.add(origin);
+}
+function isAllowedOrigin(origin, host, protocol) {
+  if (!origin || allowedOrigins.has(origin)) return true;
+  try {
+    const parsedOrigin = new URL(origin);
+    return parsedOrigin.host === host && parsedOrigin.protocol === `${protocol}:`;
+  } catch {
+    return false;
+  }
+}
 const io = new Server(httpServer, {
-  cors: { origin: [...allowedOrigins] },
+  cors: { origin: true, credentials: true },
+  allowRequest: (request, callback) => {
+    const forwardedProtocol = trustProxyHops > 0 ? request.headers["x-forwarded-proto"]?.split(",")[0] : undefined;
+    const protocol = forwardedProtocol ?? (request.socket.encrypted ? "https" : "http");
+    callback(null, isAllowedOrigin(request.headers.origin, request.headers.host, protocol));
+  },
 });
 const activeSockets = new Map();
 const activeCalls = new Map();
@@ -245,8 +321,13 @@ const ringTimeoutMs = 90_000;
 app.use(express.json({ limit: "1mb" }));
 app.use((request, response, next) => {
   const origin = request.get("origin");
-  if (origin && allowedOrigins.has(origin)) {
+  const protocol = request.protocol;
+  if (!isAllowedOrigin(origin, request.get("host"), protocol)) {
+    return response.status(403).json({ error: "This request origin is not allowed." });
+  }
+  if (origin) {
     response.setHeader("Access-Control-Allow-Origin", origin);
+    response.setHeader("Access-Control-Allow-Credentials", "true");
     response.setHeader("Vary", "Origin");
   }
   response.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
@@ -255,7 +336,157 @@ app.use((request, response, next) => {
   next();
 });
 
-const userById = database.prepare("SELECT id, email, name, created_at AS createdAt FROM users WHERE id = ?");
+const userById = database.prepare("SELECT id, email, name, is_admin AS isAdmin, created_at AS createdAt FROM users WHERE id = ?");
+const sessionByToken = database.prepare(`
+  SELECT sessions.user_id AS userId, users.email
+  FROM sessions JOIN users ON users.id = sessions.user_id
+  WHERE sessions.token_hash = ? AND sessions.expires_at > ?
+`);
+function isAdmin(userId) {
+  const user = userById.get(userId);
+  return Boolean(user && (!isProduction || (user.isAdmin === 1 && adminEmails.has(user.email.toLowerCase()))));
+}
+function publicUser(user) {
+  return { ...user, isAdmin: isAdmin(user.id) };
+}
+function hashPassword(password) {
+  const salt = randomBytes(16);
+  const hash = scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+  return `${salt.toString("base64url")}.${hash.toString("base64url")}`;
+}
+function verifyPassword(password, encodedHash) {
+  const [saltValue, hashValue] = encodedHash.split(".");
+  if (!saltValue || !hashValue) return false;
+  const salt = Buffer.from(saltValue, "base64url");
+  const expectedHash = Buffer.from(hashValue, "base64url");
+  if (salt.length !== 16 || expectedHash.length !== 64) return false;
+  const actualHash = scryptSync(password, salt, expectedHash.length, { N: 16384, r: 8, p: 1 });
+  return timingSafeEqual(actualHash, expectedHash);
+}
+function hashSessionToken(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+function matchesSecret(candidate, expected) {
+  if (!candidate || !expected) return false;
+  const candidateHash = createHash("sha256").update(candidate).digest();
+  const expectedHash = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(candidateHash, expectedHash);
+}
+let lastAuthThrottleCleanup = 0;
+function consumeAuthAttempt(action, email, request, limit, windowMs) {
+  const remoteAddress = request.ip ?? request.socket.remoteAddress ?? "unknown";
+  const keyHash = hashSessionToken(`${action}\0${email}\0${remoteAddress}`);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  if (now.getTime() - lastAuthThrottleCleanup >= 60 * 60 * 1000) {
+    database.prepare("DELETE FROM auth_throttles WHERE window_started_at < ?")
+      .run(new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString());
+    lastAuthThrottleCleanup = now.getTime();
+  }
+  const record = database.prepare("SELECT attempts, window_started_at AS windowStartedAt FROM auth_throttles WHERE key_hash = ?").get(keyHash);
+  if (record && now.getTime() - Date.parse(record.windowStartedAt) < windowMs) {
+    if (record.attempts >= limit) {
+      return Math.max(1, Math.ceil((windowMs - (now.getTime() - Date.parse(record.windowStartedAt))) / 1000));
+    }
+    database.prepare("UPDATE auth_throttles SET attempts = attempts + 1 WHERE key_hash = ?").run(keyHash);
+    return 0;
+  }
+  database.prepare(`
+    INSERT INTO auth_throttles (key_hash, attempts, window_started_at) VALUES (?, 1, ?)
+    ON CONFLICT(key_hash) DO UPDATE SET attempts = 1, window_started_at = excluded.window_started_at
+  `).run(keyHash, nowIso);
+  return 0;
+}
+function clearAuthAttempts(action, email, request) {
+  const remoteAddress = request.ip ?? request.socket.remoteAddress ?? "unknown";
+  database.prepare("DELETE FROM auth_throttles WHERE key_hash = ?")
+    .run(hashSessionToken(`${action}\0${email}\0${remoteAddress}`));
+}
+function emailLink(parameter, token) {
+  if (!publicUrl) throw new Error("INCHAT_PUBLIC_URL is required for verification emails.");
+  const base = new URL(publicUrl);
+  if (base.username || base.password) throw new Error("INCHAT_PUBLIC_URL must not contain credentials.");
+  const link = new URL("/", base);
+  if (isProduction && link.protocol !== "https:") throw new Error("Production email links require an HTTPS public URL.");
+  link.searchParams.set(parameter, token);
+  return link.toString();
+}
+async function sendResendEmail(to, subject, text, html) {
+  if (!resendApiKey || !emailFrom) throw new Error("Email delivery is not configured. Set RESEND_API_KEY and INCHAT_EMAIL_FROM.");
+  let response;
+  try {
+    response = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${resendApiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ from: emailFrom, to: [to], subject, text, html }),
+    });
+  } catch (error) {
+    console.error("Resend email request failed:", error);
+    throw new Error("Email delivery is temporarily unavailable.");
+  }
+  if (!response.ok) {
+    console.error(`Resend rejected an email request with status ${response.status}.`);
+    throw new Error("Email delivery is temporarily unavailable.");
+  }
+}
+function readSessionToken(request) {
+  const cookieHeader = request.get("cookie") ?? "";
+  const sessionCookie = cookieHeader.split(";").map((part) => part.trim()).find((part) => part.startsWith(`${sessionCookieName}=`));
+  return sessionCookie ? sessionCookie.slice(sessionCookieName.length + 1) : "";
+}
+function setSessionCookie(response, token) {
+  const secure = isProduction || sessionCookieSameSite === "None" ? "; Secure" : "";
+  response.setHeader("Set-Cookie", `${sessionCookieName}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=${sessionCookieSameSite}; Max-Age=${sessionLifetimeSeconds}${secure}`);
+}
+function clearSessionCookie(response) {
+  const secure = isProduction || sessionCookieSameSite === "None" ? "; Secure" : "";
+  response.setHeader("Set-Cookie", `${sessionCookieName}=; Path=/; HttpOnly; SameSite=${sessionCookieSameSite}; Max-Age=0${secure}`);
+}
+function createSession(userId, response) {
+  const token = randomBytes(32).toString("base64url");
+  const createdAt = new Date();
+  const expiresAt = new Date(createdAt.getTime() + sessionLifetimeSeconds * 1000).toISOString();
+  database.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(createdAt.toISOString());
+  database.prepare("INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
+    .run(hashSessionToken(token), userId, createdAt.toISOString(), expiresAt);
+  setSessionCookie(response, token);
+}
+io.use((socket, next) => {
+  const cookieHeader = socket.handshake.headers.cookie ?? "";
+  const sessionCookie = cookieHeader.split(";").map((part) => part.trim()).find((part) => part.startsWith(`${sessionCookieName}=`));
+  const token = sessionCookie ? sessionCookie.slice(sessionCookieName.length + 1) : "";
+  const session = token ? sessionByToken.get(hashSessionToken(token), new Date().toISOString()) : null;
+  if (!session) return next(new Error("Please sign in to connect."));
+  socket.data.userId = session.userId;
+  next();
+});
+app.use("/api", (request, response, next) => {
+  if (["/login", "/signup", "/verify-email", "/password-reset", "/password-reset/confirm", "/logout", "/health"].includes(request.path)) return next();
+  const token = readSessionToken(request);
+  const session = token ? sessionByToken.get(hashSessionToken(token), new Date().toISOString()) : null;
+  if (!session) return response.status(401).json({ error: "Please sign in to continue." });
+
+  const body = request.body && typeof request.body === "object" ? request.body : {};
+  const claimedUserIds = [
+    request.query.userId,
+    request.get("x-user-id"),
+    body.userId,
+    body.senderId,
+    body.ownerId,
+    body.callerId,
+    body.followerId,
+    body.authorId,
+  ];
+  if (claimedUserIds.some((claimedId) => claimedId !== undefined && claimedId !== null && claimedId !== "" && claimedId !== session.userId)) {
+    return response.status(403).json({ error: "The signed-in account does not match this request." });
+  }
+  request.auth = { userId: session.userId, email: session.email };
+  response.setHeader("Cache-Control", "private, no-store");
+  next();
+});
 const connectionExists = database.prepare("SELECT 1 FROM connections WHERE user_a_id = ? AND user_b_id = ?");
 function isConnected(firstId, secondId) {
   const [userAId, userBId] = [firstId, secondId].sort();
@@ -294,28 +525,36 @@ function displayTime(isoDate) {
   return new Intl.DateTimeFormat("en", { month: "short", day: "numeric" }).format(date);
 }
 
-function getStorageInfo() {
-  const mediaCount = database.prepare("SELECT COUNT(*) AS count FROM media_files").get().count;
-  const mediaBytes = database.prepare("SELECT COALESCE(SUM(byte_size), 0) AS bytes FROM media_files").get().bytes;
+function getStorageInfo(userId = null) {
+  const scoped = userId !== null;
+  const count = (query, ...values) => database.prepare(query).get(...values).count;
+  const userFilter = (allQuery, scopedQuery, ...values) => count(scoped ? scopedQuery : allQuery, ...(scoped ? values : []));
+  const now = new Date().toISOString();
   return {
-    databaseBytes: statSync(databasePath).size,
-    mediaBytes,
-    mediaFiles: mediaCount,
-    users: database.prepare("SELECT COUNT(*) AS count FROM users").get().count,
-    messages: database.prepare("SELECT COUNT(*) AS count FROM messages").get().count,
-    calls: database.prepare("SELECT COUNT(*) AS count FROM calls").get().count,
-    connections: database.prepare("SELECT COUNT(*) AS count FROM connections").get().count,
-    pendingRequests: database.prepare("SELECT COUNT(*) AS count FROM connection_requests WHERE status = 'pending'").get().count,
-    posts: database.prepare("SELECT COUNT(*) AS count FROM posts").get().count,
-    postLikes: database.prepare("SELECT COUNT(*) AS count FROM post_likes").get().count,
-    postComments: database.prepare("SELECT COUNT(*) AS count FROM post_comments").get().count,
-    postReposts: database.prepare("SELECT COUNT(*) AS count FROM post_reposts").get().count,
-    savedPosts: database.prepare("SELECT COUNT(*) AS count FROM saved_posts").get().count,
-    stories: database.prepare("SELECT COUNT(*) AS count FROM stories").get().count,
-    activeStories: database.prepare("SELECT COUNT(*) AS count FROM stories WHERE expires_at > ?").get(new Date().toISOString()).count,
-    notes: database.prepare("SELECT COUNT(*) AS count FROM notes").get().count,
-    activeNotes: database.prepare("SELECT COUNT(*) AS count FROM notes WHERE expires_at > ?").get(new Date().toISOString()).count,
-    activeLocationShares: database.prepare("SELECT COUNT(*) AS count FROM live_location_shares WHERE revoked_at IS NULL AND expires_at > ?").get(new Date().toISOString()).count,
+    databaseBytes: scoped ? 0 : statSync(databasePath).size,
+    mediaBytes: userFilter("SELECT COALESCE(SUM(byte_size), 0) AS count FROM media_files", "SELECT COALESCE(SUM(byte_size), 0) AS count FROM media_files WHERE owner_id = ?", userId),
+    mediaFiles: userFilter("SELECT COUNT(*) AS count FROM media_files", "SELECT COUNT(*) AS count FROM media_files WHERE owner_id = ?", userId),
+    users: scoped ? 1 : count("SELECT COUNT(*) AS count FROM users"),
+    messages: userFilter("SELECT COUNT(*) AS count FROM messages", "SELECT COUNT(*) AS count FROM messages WHERE sender_id = ? OR recipient_id = ?", userId, userId),
+    calls: userFilter("SELECT COUNT(*) AS count FROM calls", "SELECT COUNT(*) AS count FROM calls WHERE caller_id = ? OR recipient_id = ?", userId, userId),
+    connections: userFilter("SELECT COUNT(*) AS count FROM connections", "SELECT COUNT(*) AS count FROM connections WHERE user_a_id = ? OR user_b_id = ?", userId, userId),
+    pendingRequests: userFilter("SELECT COUNT(*) AS count FROM connection_requests WHERE status = 'pending'", "SELECT COUNT(*) AS count FROM connection_requests WHERE status = 'pending' AND (sender_id = ? OR recipient_id = ?)", userId, userId),
+    posts: userFilter("SELECT COUNT(*) AS count FROM posts", "SELECT COUNT(*) AS count FROM posts WHERE author_id = ?", userId),
+    postLikes: userFilter("SELECT COUNT(*) AS count FROM post_likes", "SELECT COUNT(*) AS count FROM post_likes WHERE user_id = ?", userId),
+    postComments: userFilter("SELECT COUNT(*) AS count FROM post_comments", "SELECT COUNT(*) AS count FROM post_comments WHERE author_id = ?", userId),
+    postReposts: userFilter("SELECT COUNT(*) AS count FROM post_reposts", "SELECT COUNT(*) AS count FROM post_reposts WHERE user_id = ?", userId),
+    savedPosts: userFilter("SELECT COUNT(*) AS count FROM saved_posts", "SELECT COUNT(*) AS count FROM saved_posts WHERE user_id = ?", userId),
+    stories: userFilter("SELECT COUNT(*) AS count FROM stories", "SELECT COUNT(*) AS count FROM stories WHERE author_id = ?", userId),
+    activeStories: scoped
+      ? count("SELECT COUNT(*) AS count FROM stories WHERE author_id = ? AND expires_at > ?", userId, now)
+      : count("SELECT COUNT(*) AS count FROM stories WHERE expires_at > ?", now),
+    notes: userFilter("SELECT COUNT(*) AS count FROM notes", "SELECT COUNT(*) AS count FROM notes WHERE author_id = ?", userId),
+    activeNotes: scoped
+      ? count("SELECT COUNT(*) AS count FROM notes WHERE author_id = ? AND expires_at > ?", userId, now)
+      : count("SELECT COUNT(*) AS count FROM notes WHERE expires_at > ?", now),
+    activeLocationShares: scoped
+      ? count("SELECT COUNT(*) AS count FROM live_location_shares WHERE (sender_id = ? OR recipient_id = ?) AND revoked_at IS NULL AND expires_at > ?", userId, userId, now)
+      : count("SELECT COUNT(*) AS count FROM live_location_shares WHERE revoked_at IS NULL AND expires_at > ?", now),
   };
 }
 
@@ -590,22 +829,198 @@ app.get("/api/health", (_request, response) => response.json({ status: "ok" }));
 app.post("/api/login", (request, response) => {
   const name = typeof request.body.name === "string" ? request.body.name.trim() : "";
   const email = typeof request.body.email === "string" ? request.body.email.trim().toLowerCase() : "";
-  if (name.length < 1 || name.length > 60 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return response.status(400).json({ error: "Enter a display name and valid email for this local demo account." });
+  const password = typeof request.body.password === "string" ? request.body.password : "";
+  const invalidName = isProduction ? name.length > 60 : name.length < 1 || name.length > 60;
+  if (invalidName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+    || (isProduction && (password.length < 12 || password.length > 256))) {
+    return response.status(400).json({ error: isProduction
+      ? "Enter a valid email and a password between 12 and 256 characters."
+      : "Enter a display name and valid email for this local demo account." });
   }
 
-  const existingUser = database.prepare("SELECT id FROM users WHERE email = ?").get(email);
+  const retryAfter = consumeAuthAttempt("login", email, request, 10, 15 * 60 * 1000);
+  if (retryAfter) {
+    response.setHeader("Retry-After", String(retryAfter));
+    return response.status(429).json({ error: "Too many sign-in attempts. Try again later." });
+  }
+  const existingUser = database.prepare("SELECT id, password_hash AS passwordHash, is_admin AS isAdmin FROM users WHERE email = ?").get(email);
+  if (isProduction && (!existingUser || !existingUser.passwordHash || !verifyPassword(password, existingUser.passwordHash))) {
+    return response.status(401).json({ error: "Sign-in failed. Check your email and password." });
+  }
   const id = existingUser?.id ?? randomUUID();
   if (!existingUser) {
-    database.prepare("INSERT INTO users (id, email, name, created_at) VALUES (?, ?, ?, ?)").run(id, email, name, new Date().toISOString());
+    database.prepare("INSERT INTO users (id, email, name, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(id, email, name, null, 0, new Date().toISOString());
   }
+  clearAuthAttempts("login", email, request);
+  createSession(id, response);
   const user = userById.get(id);
-  response.json({ user });
+  response.json({ user: publicUser(user) });
   io.emit("data:changed", { type: "user", userId: id });
 });
 
+app.post("/api/signup", async (request, response) => {
+  const name = typeof request.body.name === "string" ? request.body.name.trim() : "";
+  const email = typeof request.body.email === "string" ? request.body.email.trim().toLowerCase() : "";
+  const password = typeof request.body.password === "string" ? request.body.password : "";
+  const submittedSetupToken = typeof request.body.adminSetupToken === "string" ? request.body.adminSetupToken : "";
+  if (!isProduction) return response.status(404).json({ error: "Public sign-up is available in production only." });
+  if (name.length < 1 || name.length > 60 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+    || password.length < 12 || password.length > 256) {
+    return response.status(400).json({ error: "Enter a display name, valid email, and a password between 12 and 256 characters." });
+  }
+  const retryAfter = consumeAuthAttempt("signup", email, request, 3, 60 * 60 * 1000);
+  if (retryAfter) {
+    response.setHeader("Retry-After", String(retryAfter));
+    return response.status(429).json({ error: "Too many sign-up requests. Try again later." });
+  }
+
+  const existingUser = database.prepare("SELECT id FROM users WHERE email = ?").get(email);
+  if (existingUser) return response.status(202).json({ verificationRequired: true });
+
+  const isConfiguredAdminEmail = adminEmails.has(email);
+  const isAdminAccount = isConfiguredAdminEmail && matchesSecret(submittedSetupToken, adminSetupToken);
+  if (isConfiguredAdminEmail && !isAdminAccount) {
+    return response.status(403).json({ error: "Administrator account setup requires the configured setup token." });
+  }
+  if (!resendApiKey || !emailFrom || !publicUrl) {
+    return response.status(503).json({ error: "Email verification is not configured. Set up Resend and the public app URL before allowing sign-up." });
+  }
+
+  const token = randomBytes(32).toString("base64url");
+  let verificationUrl;
+  try {
+    verificationUrl = emailLink("verify", token);
+  } catch (error) {
+    return response.status(503).json({ error: error instanceof Error ? error.message : "The public verification URL is not configured." });
+  }
+  const createdAt = new Date();
+  const expiresAt = new Date(createdAt.getTime() + 30 * 60 * 1000).toISOString();
+  const tokenHash = hashSessionToken(token);
+  database.prepare("DELETE FROM pending_signups WHERE expires_at <= ?").run(createdAt.toISOString());
+  database.prepare(`
+    INSERT INTO pending_signups (email, name, password_hash, is_admin, token_hash, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(email) DO UPDATE SET name = excluded.name, password_hash = excluded.password_hash,
+      is_admin = excluded.is_admin, token_hash = excluded.token_hash, created_at = excluded.created_at,
+      expires_at = excluded.expires_at
+  `).run(email, name, hashPassword(password), isAdminAccount ? 1 : 0, tokenHash, createdAt.toISOString(), expiresAt);
+  try {
+    await sendResendEmail(email, "Verify your INChat account", `Confirm your email address: ${verificationUrl}`, `<p>Confirm your email address to finish creating your INChat account.</p><p><a href="${verificationUrl}">Verify email</a></p><p>This link expires in 30 minutes.</p>`);
+  } catch (error) {
+    database.prepare("DELETE FROM pending_signups WHERE email = ? AND token_hash = ?").run(email, tokenHash);
+    console.error("Could not send an INChat verification email.");
+    return response.status(502).json({ error: error instanceof Error ? error.message : "Email delivery is temporarily unavailable." });
+  }
+  response.status(202).json({ verificationRequired: true });
+});
+
+app.post("/api/verify-email", (request, response) => {
+  const token = typeof request.body.token === "string" ? request.body.token : "";
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    return response.status(400).json({ error: "This verification link is invalid or expired. Start sign-up again." });
+  }
+  const retryAfter = consumeAuthAttempt("verify-email", "", request, 10, 15 * 60 * 1000);
+  if (retryAfter) {
+    response.setHeader("Retry-After", String(retryAfter));
+    return response.status(429).json({ error: "Too many verification attempts. Request a new email and try again later." });
+  }
+  const now = new Date().toISOString();
+  const pendingSignup = database.prepare(`
+    SELECT email, name, password_hash AS passwordHash, is_admin AS isAdmin
+    FROM pending_signups WHERE token_hash = ? AND expires_at > ?
+  `).get(hashSessionToken(token), now);
+  if (!pendingSignup) return response.status(400).json({ error: "This verification link is invalid or expired. Start sign-up again." });
+  if (database.prepare("SELECT 1 FROM users WHERE email = ?").get(pendingSignup.email)) {
+    database.prepare("DELETE FROM pending_signups WHERE email = ?").run(pendingSignup.email);
+    return response.status(409).json({ error: "An account already exists for this email. Sign in or reset its password." });
+  }
+
+  const userId = randomUUID();
+  database.prepare("INSERT INTO users (id, email, name, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .run(userId, pendingSignup.email, pendingSignup.name, pendingSignup.passwordHash, pendingSignup.isAdmin, now);
+  database.prepare("DELETE FROM pending_signups WHERE email = ?").run(pendingSignup.email);
+  clearAuthAttempts("verify-email", "", request);
+  createSession(userId, response);
+  response.status(201).json({ user: publicUser(userById.get(userId)) });
+  io.emit("data:changed", { type: "user", userId });
+});
+
+app.post("/api/password-reset", async (request, response) => {
+  const email = typeof request.body.email === "string" ? request.body.email.trim().toLowerCase() : "";
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return response.status(200).json({ message: "If an account exists for that email, a reset link will be sent." });
+  }
+  const retryAfter = consumeAuthAttempt("password-reset", email, request, 3, 60 * 60 * 1000);
+  if (retryAfter) {
+    response.setHeader("Retry-After", String(retryAfter));
+    return response.status(429).json({ error: "Too many reset requests. Try again later." });
+  }
+  if (!resendApiKey || !emailFrom || !publicUrl) {
+    return response.status(503).json({ error: "Password recovery email is not configured." });
+  }
+
+  const user = database.prepare("SELECT id FROM users WHERE email = ?").get(email);
+  if (user) {
+    const token = randomBytes(32).toString("base64url");
+    let resetUrl;
+    try {
+      resetUrl = emailLink("reset", token);
+    } catch (error) {
+      return response.status(503).json({ error: error instanceof Error ? error.message : "The public app URL is not configured." });
+    }
+    const createdAt = new Date();
+    const expiresAt = new Date(createdAt.getTime() + 30 * 60 * 1000).toISOString();
+    const tokenHash = hashSessionToken(token);
+    database.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(user.id);
+    database.prepare("DELETE FROM password_reset_tokens WHERE expires_at <= ?").run(createdAt.toISOString());
+    database.prepare("INSERT INTO password_reset_tokens (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
+      .run(tokenHash, user.id, createdAt.toISOString(), expiresAt);
+    try {
+      await sendResendEmail(email, "Reset your INChat password", `Reset your password: ${resetUrl}`, `<p>Use this link to reset your INChat password.</p><p><a href="${resetUrl}">Reset password</a></p><p>This link expires in 30 minutes. If you did not request this, ignore this email.</p>`);
+    } catch (error) {
+      database.prepare("DELETE FROM password_reset_tokens WHERE token_hash = ?").run(tokenHash);
+      console.error("Could not send an INChat password reset email.");
+      return response.status(502).json({ error: error instanceof Error ? error.message : "Email delivery is temporarily unavailable." });
+    }
+  }
+  response.status(202).json({ message: "If an account exists for that email, a reset link will be sent." });
+});
+
+app.post("/api/password-reset/confirm", (request, response) => {
+  const token = typeof request.body.token === "string" ? request.body.token : "";
+  const password = typeof request.body.password === "string" ? request.body.password : "";
+  if (password.length < 12 || password.length > 256) {
+    return response.status(400).json({ error: "Choose a password between 12 and 256 characters." });
+  }
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    return response.status(400).json({ error: "This password reset link is invalid or expired. Request a new one." });
+  }
+  const retryAfter = consumeAuthAttempt("password-reset-confirm", "", request, 5, 15 * 60 * 1000);
+  if (retryAfter) {
+    response.setHeader("Retry-After", String(retryAfter));
+    return response.status(429).json({ error: "Too many password reset attempts. Try again later." });
+  }
+  const now = new Date().toISOString();
+  const reset = database.prepare("SELECT user_id AS userId FROM password_reset_tokens WHERE token_hash = ? AND expires_at > ?")
+    .get(hashSessionToken(token), now);
+  if (!reset) return response.status(400).json({ error: "This password reset link is invalid or expired. Request a new one." });
+  database.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hashPassword(password), reset.userId);
+  database.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(reset.userId);
+  database.prepare("DELETE FROM sessions WHERE user_id = ?").run(reset.userId);
+  clearAuthAttempts("password-reset-confirm", "", request);
+  response.json({ passwordReset: true });
+});
+
+app.post("/api/logout", (request, response) => {
+  const token = readSessionToken(request);
+  if (token) database.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashSessionToken(token));
+  clearSessionCookie(response);
+  response.json({ signedOut: true });
+});
+
 app.get("/api/bootstrap", (request, response) => {
-  const userId = typeof request.query.userId === "string" ? request.query.userId : "";
+  const userId = request.auth.userId;
   const user = userById.get(userId);
   if (!user) return response.status(404).json({ error: "Local account not found. Please sign in again." });
   cleanExpiredEphemeral();
@@ -828,7 +1243,8 @@ app.get("/api/bootstrap", (request, response) => {
     updatedAt: preference.updatedAt,
   }));
   response.json({
-    user, chats, calls, directory, incomingRequests, storage: getStorageInfo(),
+    user: publicUser(user), chats, calls, directory, incomingRequests,
+    storage: isAdmin(userId) ? getStorageInfo() : getStorageInfo(userId),
     feed, updates, notes, followRequests, following, locationShares, chatPreferences,
   });
 });
@@ -1631,9 +2047,13 @@ app.delete("/api/calls/:callId", (request, response) => {
   response.json({ deleted: removed.changes > 0 });
 });
 
-app.get("/api/storage", (_request, response) => response.json(getStorageInfo()));
+app.get("/api/storage", (request, response) => {
+  if (!isAdmin(request.auth.userId)) return response.status(403).json({ error: "Only a configured administrator can view shared storage." });
+  response.json(getStorageInfo());
+});
 
-app.delete("/api/storage", (_request, response) => {
+app.delete("/api/storage", (request, response) => {
+  if (!isAdmin(request.auth.userId)) return response.status(403).json({ error: "Only a configured administrator can clear shared storage." });
   for (const call of [...activeCalls.values()]) finishCall(call.id, "failed");
   const messagePayloads = database.prepare("SELECT content_type AS kind, metadata_json AS payloadJson FROM messages WHERE metadata_json IS NOT NULL").all();
   const mediaIds = messagePayloads.flatMap((message) => parseJson(message.payloadJson, {}).mediaIds ?? []);
@@ -1657,7 +2077,7 @@ app.delete("/api/storage", (_request, response) => {
 });
 
 io.on("connection", (socket) => {
-  const userId = typeof socket.handshake.query.userId === "string" ? socket.handshake.query.userId : "";
+  const userId = socket.data.userId;
   if (!userById.get(userId)) {
     socket.disconnect(true);
     return;
@@ -1810,21 +2230,33 @@ io.on("connection", (socket) => {
   });
 });
 
+const webBuildDirectory = resolve("dist");
+const webEntryPoint = resolve(webBuildDirectory, "index.html");
+if (existsSync(webEntryPoint)) {
+  app.use(express.static(webBuildDirectory, { index: false }));
+  app.use((request, response, next) => {
+    if (request.method !== "GET" || request.path === "/api" || request.path.startsWith("/api/")
+      || request.path === "/socket.io" || request.path.startsWith("/socket.io/")) return next();
+    response.sendFile(webEntryPoint, (error) => {
+      if (error) next(error);
+    });
+  });
+}
+
 app.use((error, request, response, _next) => {
-  console.error("Local API error:", error);
+  console.error("INChat request error:", error);
   if (!response.headersSent) {
     const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 500 ? error.status : 500;
     const message = status === 413
       ? request.path === "/api/media" ? "Media uploads are limited to 25 MB." : "The request exceeds the server body limit."
       : status === 400
         ? "The request body is invalid."
-        : "The local API could not complete the request.";
+        : "The INChat service could not complete the request.";
     response.status(status).json({ error: message });
   }
 });
 
-const listenHost = lanHost || "127.0.0.1";
+const listenHost = lanHost || (isProduction ? "0.0.0.0" : "127.0.0.1");
 httpServer.listen(port, listenHost, () => {
-  console.log(`INChat local API listening at http://${listenHost}:${port}`);
-  console.log(`SQLite database: ${databasePath}`);
+  console.log(`INChat service listening on ${listenHost}:${port}`);
 });

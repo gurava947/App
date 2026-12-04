@@ -1,10 +1,27 @@
 import type { BootstrapData, ChatTheme, FeedComment, FeedPost, MediaFile, MessageKind, MessagePayloadInput, StorageInfo, StoryUpdate, User, UserNote } from "../types";
 
-const apiBase = `${window.location.protocol}//${window.location.hostname}:3005/api`;
-export const realtimeUrl = `${window.location.protocol}//${window.location.hostname}:3005`;
+const configuredApiOrigin = import.meta.env.VITE_API_ORIGIN?.trim().replace(/\/+$/, "") ?? "";
+const apiOrigin = (() => {
+  if (!configuredApiOrigin) return window.location.origin;
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(configuredApiOrigin);
+  } catch {
+    throw new Error("VITE_API_ORIGIN must be an absolute HTTP or HTTPS origin.");
+  }
+  if (!["http:", "https:"].includes(parsedOrigin.protocol) || parsedOrigin.origin !== configuredApiOrigin
+    || (window.location.protocol === "https:" && parsedOrigin.protocol !== "https:")) {
+    throw new Error("VITE_API_ORIGIN must be an origin without a path and use HTTPS for a secure site.");
+  }
+  return parsedOrigin.origin;
+})();
+const apiBase = `${apiOrigin}/api`;
+const apiCredentials: RequestCredentials = apiOrigin === window.location.origin ? "same-origin" : "include";
+export const realtimeUrl = apiOrigin;
 
 function absoluteMedia(media: MediaFile): MediaFile {
-  return { ...media, url: new URL(media.url, realtimeUrl).toString() };
+  const mediaPath = new URL(media.url, apiOrigin);
+  return { ...media, url: new URL(`${mediaPath.pathname}${mediaPath.search}`, apiOrigin).toString() };
 }
 
 function normalizeBootstrap(data: BootstrapData): BootstrapData {
@@ -30,6 +47,13 @@ function normalizeBootstrap(data: BootstrapData): BootstrapData {
   };
 }
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
@@ -37,28 +61,47 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     response = await fetch(`${apiBase}${path}`, {
       ...init,
+      credentials: apiCredentials,
       headers,
     });
   } catch {
-    throw new Error("Cannot reach the local INChat server. Start it with npm run dev:server.");
+    throw new Error("Cannot reach the INChat service.");
   }
 
   const result = await response.json() as T & { error?: string };
-  if (!response.ok) throw new Error(result.error ?? `Local API request failed (${response.status}).`);
+  if (!response.ok) throw new ApiError(result.error ?? `INChat request failed (${response.status}).`, response.status);
   return result;
 }
 
 export const api = {
-  login: (name: string, email: string) => request<{ user: User }>("/login", {
+  login: (name: string, email: string, password: string) => request<{ user: User }>("/login", {
     method: "POST",
-    body: JSON.stringify({ name, email }),
+    body: JSON.stringify({ name, email, password }),
   }),
+  signup: (name: string, email: string, password: string, adminSetupToken?: string) => request<{ verificationRequired: boolean }>("/signup", {
+    method: "POST",
+    body: JSON.stringify({ name, email, password, adminSetupToken }),
+  }),
+  verifyEmail: (token: string) => request<{ user: User }>("/verify-email", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  }),
+  requestPasswordReset: (email: string) => request<{ message: string }>("/password-reset", {
+    method: "POST",
+    body: JSON.stringify({ email }),
+  }),
+  confirmPasswordReset: (token: string, password: string) => request<{ passwordReset: boolean }>("/password-reset/confirm", {
+    method: "POST",
+    body: JSON.stringify({ token, password }),
+  }),
+  logout: () => request<{ signedOut: boolean }>("/logout", { method: "POST" }),
   bootstrap: async (userId: string) => normalizeBootstrap(await request<BootstrapData>(`/bootstrap?userId=${encodeURIComponent(userId)}`)),
   uploadMedia: async (userId: string, file: File) => {
     let response: Response;
     try {
       response = await fetch(`${apiBase}/media`, {
         method: "POST",
+        credentials: apiCredentials,
         headers: {
           "Content-Type": file.type || "application/octet-stream",
           "X-User-Id": userId,
@@ -67,10 +110,10 @@ export const api = {
         body: file,
       });
     } catch {
-      throw new Error("Cannot upload media to the local INChat server.");
+      throw new Error("Cannot upload media to the configured INChat service.");
     }
     const result = await response.json() as { media?: MediaFile; error?: string };
-    if (!response.ok) throw new Error(result.error ?? `Media upload failed (${response.status}).`);
+    if (!response.ok) throw new ApiError(result.error ?? `Media upload failed (${response.status}).`, response.status);
     if (!result.media) throw new Error("The server did not return the uploaded media.");
     return absoluteMedia(result.media);
   },

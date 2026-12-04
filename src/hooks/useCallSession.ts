@@ -208,7 +208,7 @@ export function useCallSession(user: User | null, onHistoryChanged: () => void, 
 
   useEffect(() => {
     if (!user) return;
-    const socket = io(realtimeUrl, { query: { userId: user.id } });
+    const socket = io(realtimeUrl, { withCredentials: true });
     socketRef.current = socket;
 
     socket.on("call:incoming", (event: { callId: string; callerId: string; callerName: string; kind: CallKind }) => {

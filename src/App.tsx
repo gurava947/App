@@ -6,7 +6,7 @@ import { BottomNav, Topbar } from "./components/Layout";
 import { ChatsPage, NewMessageModal } from "./components/Chats";
 import { CallOverlay, CallsPage, LoginPage, ReelsPage, SettingsPage, UpdatesPage } from "./components/Pages";
 import { Icon } from "./components/Icon";
-import { api, realtimeUrl } from "./services/api";
+import { ApiError, api, realtimeUrl } from "./services/api";
 import { useCallSession } from "./hooks/useCallSession";
 import { defaultChatTheme } from "./data/chatThemes";
 import type { Chat, ChatTheme, MessageKind, MessagePayloadInput, Page, User } from "./types";
@@ -36,7 +36,8 @@ function storedUser(): User | null {
   try {
     const user: unknown = JSON.parse(saved);
     if (user && typeof user === "object" && "id" in user && "email" in user && "name" in user && "createdAt" in user
-      && typeof user.id === "string" && typeof user.email === "string" && typeof user.name === "string" && typeof user.createdAt === "string") {
+      && "isAdmin" in user && typeof user.id === "string" && typeof user.email === "string" && typeof user.name === "string"
+      && typeof user.createdAt === "string" && typeof user.isAdmin === "boolean") {
       return user as User;
     }
     return null;
@@ -82,6 +83,8 @@ function App() {
   const refresh = useCallback(async (accountId: string) => {
     const next = await api.bootstrap(accountId);
     setData(next);
+    setUser(next.user);
+    localStorage.setItem(userStorageKey, JSON.stringify(next.user));
     setSelectedId((current) => next.chats.some((chat) => chat.id === current) ? current : (next.chats[0]?.id ?? ""));
     setServerError("");
   }, []);
@@ -104,6 +107,8 @@ function App() {
       void api.bootstrap(user.id).then((next) => {
         if (!active) return;
         setData(next);
+        setUser(next.user);
+        localStorage.setItem(userStorageKey, JSON.stringify(next.user));
         const currentShare = liveLocationRef.current;
         if (currentShare && !next.locationShares.some((share) => share.id === currentShare.id)) {
           if (currentShare.watchId !== null && navigator.geolocation) navigator.geolocation.clearWatch(currentShare.watchId);
@@ -127,12 +132,20 @@ function App() {
         setSelectedId((current) => next.chats.some((chat) => chat.id === current) ? current : (next.chats[0]?.id ?? ""));
         setServerError("");
       }).catch((error: unknown) => {
-        if (active) setServerError(error instanceof Error ? error.message : "Could not load local account data.");
+        if (!active) return;
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          localStorage.removeItem(userStorageKey);
+          setData(null);
+          setUser(null);
+          setServerError("");
+          return;
+        }
+        setServerError(error instanceof Error ? error.message : "Could not load account data.");
       });
     };
 
     load();
-    const socket = io(realtimeUrl, { query: { userId: user.id } });
+    const socket = io(realtimeUrl, { withCredentials: true });
     socketRef.current = socket;
     socket.on("connect", load);
     socket.on("chat:typing", (event: { senderId?: unknown; recipientId?: unknown; typing?: unknown }) => {
@@ -172,7 +185,7 @@ function App() {
     socket.on("location:update", load);
     socket.on("location:expired", load);
     socket.on("location:revoked", load);
-    socket.on("connect_error", () => setServerError("Could not connect to the shared local service on port 3005."));
+    socket.on("connect_error", () => setServerError("Could not connect to the INChat service."));
     return () => {
       active = false;
       if (socketRef.current === socket) socketRef.current = null;
@@ -233,15 +246,33 @@ function App() {
     if (contact) chooseNewMessage(contact);
   };
 
-  const handleLogin = async (name: string, email: string) => {
-    const result = await api.login(name, email);
-    localStorage.setItem(userStorageKey, JSON.stringify(result.user));
-    setNotificationsOn(localStorage.getItem(`inchat-notifications-${result.user.id}`) === "true");
-    setDarkMode(localStorage.getItem(`inchat-theme-${result.user.id}`) === "dark");
-    setShowPresenceStatus(localStorage.getItem(presenceStatusStorageKey(result.user.id)) !== "false");
-    setUser(result.user);
+  const completeLogin = (account: User) => {
+    localStorage.setItem(userStorageKey, JSON.stringify(account));
+    setNotificationsOn(localStorage.getItem(`inchat-notifications-${account.id}`) === "true");
+    setDarkMode(localStorage.getItem(`inchat-theme-${account.id}`) === "dark");
+    setShowPresenceStatus(localStorage.getItem(presenceStatusStorageKey(account.id)) !== "false");
+    setUser(account);
     setPage("Chats");
     setServerError("");
+  };
+  const handleLogin = async (name: string, email: string, password: string) => {
+    const result = await api.login(name, email, password);
+    completeLogin(result.user);
+  };
+  const handleSignup = async (name: string, email: string, password: string, adminSetupToken: string) => {
+    await api.signup(name, email, password, adminSetupToken);
+  };
+  const handleVerifyEmail = async (token: string) => {
+    const result = await api.verifyEmail(token);
+    window.history.replaceState(null, "", window.location.pathname);
+    completeLogin(result.user);
+  };
+  const handlePasswordResetRequest = async (email: string) => {
+    const result = await api.requestPasswordReset(email);
+    return result.message;
+  };
+  const handlePasswordReset = async (token: string, password: string) => {
+    await api.confirmPasswordReset(token, password);
   };
 
   const sendMessage = async (event: FormEvent<HTMLFormElement>) => {
@@ -597,8 +628,17 @@ function App() {
     }
   };
 
-  const signOut = () => {
-    void stopLiveLocationShare().catch((error: unknown) => notify(error instanceof Error ? error.message : "The live location share could not be stopped."));
+  const signOut = async () => {
+    try {
+      await stopLiveLocationShare();
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "The live location share could not be stopped.");
+    }
+    try {
+      await api.logout();
+    } catch (error) {
+      notify(error instanceof Error ? `Sign-out could not reach the service: ${error.message}` : "Sign-out could not reach the service.");
+    }
     localStorage.removeItem(userStorageKey);
     setUser(null);
     setData(null);
@@ -606,7 +646,15 @@ function App() {
     setPage("Chats");
   };
 
-  if (!user) return <div className="app-shell"><LoginPage onLogin={handleLogin} error={serverError} /></div>;
+  if (!user) return <div className="app-shell"><LoginPage
+    onLogin={handleLogin}
+    onSignup={handleSignup}
+    onVerifyEmail={handleVerifyEmail}
+    onRequestPasswordReset={handlePasswordResetRequest}
+    onResetPassword={handlePasswordReset}
+    error={serverError}
+    secureLogin={import.meta.env.PROD}
+  /></div>;
   if (!data) return <div className="app-shell loading-shell">
     <div className="loading-card"><span className="brand-mark">IN</span><strong>{serverError || "Connecting to shared INChat storage…"}</strong><button className="primary-button" onClick={() => void refresh(user.id)}>Retry connection</button><button className="text-button" onClick={signOut}>Sign out</button></div>
   </div>;

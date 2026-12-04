@@ -49,6 +49,7 @@ button:disabled { cursor: not-allowed; }
 .login-card > small { width: 100%; color: var(--muted); text-align: center; font-size: 9px; }
 .login-error, .connection-banner { color: #b54747; font-size: 11px; }
 .login-error { padding: 10px 12px; border-radius: 10px; background: #fff0ef; }
+.login-success { width: 100%; padding: 10px 12px; border-radius: 10px; background: #e8f5ed; color: #247748; font-size: 11px; line-height: 1.5; }
 .loading-card { align-items: center; text-align: center; }
 .loading-card > strong { color: var(--ink); font-size: 12px; }
 .text-button { padding: 5px 10px; border: 0; background: transparent; color: var(--muted); font-size: 10px; cursor: pointer; }
